@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>レシート分析アプリ</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src='https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js'></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f3f4f6;
+        }
+        .container {
+            max-width: 800px;
+            margin: 0 auto;
+            padding: 1rem;
+        }
+        .loading-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background-color: rgba(255, 255, 255, 0.8);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            flex-direction: column;
+            z-index: 1000;
+        }
+    </style>
+</head>
+<body class="bg-gray-100 flex items-center justify-center min-h-screen">
+    <div class="container bg-white rounded-xl shadow-lg p-6 relative">
+        <h1 class="text-3xl font-bold text-center mb-6 text-gray-800">レシート分析アプリ</h1>
+
+        <!-- Loading overlay -->
+        <div id="loading-overlay" class="loading-overlay hidden">
+            <div class="animate-spin rounded-full h-16 w-16 border-t-4 border-b-4 border-blue-500"></div>
+            <p id="loading-text" class="mt-4 text-lg font-semibold text-gray-700">データを処理中です...</p>
+        </div>
+
+        <!-- Camera and Image Capture -->
+        <div id="camera-section" class="mb-6 text-center">
+            <video id="camera-feed" class="w-full rounded-lg shadow-md mb-4 hidden" autoplay playsinline></video>
+            <canvas id="canvas" class="w-full rounded-lg shadow-md mb-4 hidden"></canvas>
+            <div class="flex flex-col sm:flex-row justify-center gap-4">
+                <button id="camera-btn" class="bg-blue-600 text-white font-semibold py-3 px-6 rounded-lg shadow-md hover:bg-blue-700 transition duration-300">
+                    カメラを起動
+                </button>
+                <button id="capture-btn" class="bg-green-600 text-white font-semibold py-3 px-6 rounded-lg shadow-md hover:bg-green-700 transition duration-300 hidden">
+                    写真を撮る
+                </button>
+            </div>
+            <p id="message-box" class="mt-4 text-red-500 font-medium"></p>
+        </div>
+
+        <!-- Results Section -->
+        <div id="results-section" class="hidden">
+            <h2 class="text-2xl font-bold text-gray-700 mb-4">読み取り結果</h2>
+            <div class="bg-gray-50 rounded-lg p-4 mb-6 shadow-sm">
+                <h3 class="font-bold text-gray-600 mb-2">抽出された商品と価格</h3>
+                <div id="product-list" class="space-y-2 text-gray-800"></div>
+            </div>
+
+            <!-- Graph Section -->
+            <h2 class="text-2xl font-bold text-gray-700 mb-4">商品ごとの価格グラフ</h2>
+            <div class="bg-gray-50 rounded-lg p-4 shadow-sm">
+                <canvas id="price-chart"></canvas>
+            </div>
+            <div class="text-center mt-6">
+                <button id="reset-btn" class="bg-red-600 text-white font-semibold py-3 px-6 rounded-lg shadow-md hover:bg-red-700 transition duration-300">
+                    リセット
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const cameraBtn = document.getElementById('camera-btn');
+        const captureBtn = document.getElementById('capture-btn');
+        const resetBtn = document.getElementById('reset-btn');
+        const cameraFeed = document.getElementById('camera-feed');
+        const canvas = document.getElementById('canvas');
+        const messageBox = document.getElementById('message-box');
+        const resultsSection = document.getElementById('results-section');
+        const productList = document.getElementById('product-list');
+        const loadingOverlay = document.getElementById('loading-overlay');
+        const loadingText = document.getElementById('loading-text');
+        
+        let stream;
+
+        // Function to show/hide the loading overlay
+        function showLoading(text) {
+            loadingText.textContent = text;
+            loadingOverlay.classList.remove('hidden');
+        }
+
+        function hideLoading() {
+            loadingOverlay.classList.add('hidden');
+        }
+
+        // Event listener for the camera button
+        cameraBtn.addEventListener('click', async () => {
+            try {
+                showLoading('カメラを起動しています...');
+                stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+                cameraFeed.srcObject = stream;
+                cameraFeed.classList.remove('hidden');
+                cameraBtn.classList.add('hidden');
+                captureBtn.classList.remove('hidden');
+                messageBox.textContent = 'カメラの前にレシートをかざして、「写真を撮る」ボタンを押してください。';
+                hideLoading();
+            } catch (err) {
+                console.error('Error accessing camera:', err);
+                messageBox.textContent = 'カメラへのアクセスに失敗しました。カメラが利用可能か、許可されているか確認してください。';
+                hideLoading();
+            }
+        });
+
+        // Event listener for the capture button
+        captureBtn.addEventListener('click', () => {
+            showLoading('画像をキャプチャしています...');
+            const context = canvas.getContext('2d');
+            canvas.width = cameraFeed.videoWidth;
+            canvas.height = cameraFeed.videoHeight;
+            context.drawImage(cameraFeed, 0, 0, canvas.width, canvas.height);
+            stopCamera();
+            canvas.classList.remove('hidden');
+            captureBtn.classList.add('hidden');
+            messageBox.textContent = '画像を読み取り中です...';
+            
+            // OCR processing
+            Tesseract.recognize(
+                canvas.toDataURL('image/jpeg'),
+                'jpn', // Japanese language
+                { 
+                    logger: m => {
+                        console.log(m);
+                        if (m.status) {
+                            loadingText.textContent = `テキストを認識中... (${(m.progress * 100).toFixed(0)}%)`;
+                        }
+                    }
+                }
+            ).then(({ data: { text } }) => {
+                console.log(text);
+                processReceiptText(text);
+                hideLoading();
+            }).catch(err => {
+                console.error('OCR error:', err);
+                messageBox.textContent = 'レシートの読み取りに失敗しました。もう一度試してください。';
+                hideLoading();
+            });
+        });
+
+        // Event listener for the reset button
+        resetBtn.addEventListener('click', () => {
+            resetApp();
+        });
+
+        // Function to stop the camera stream
+        function stopCamera() {
+            if (stream) {
+                stream.getTracks().forEach(track => track.stop());
+                cameraFeed.srcObject = null;
+                cameraFeed.classList.add('hidden');
+            }
+        }
+
+        // Function to reset the application state
+        function resetApp() {
+            stopCamera();
+            canvas.classList.add('hidden');
+            resultsSection.classList.add('hidden');
+            cameraBtn.classList.remove('hidden');
+            captureBtn.classList.add('hidden');
+            messageBox.textContent = '';
+            productList.innerHTML = '';
+            if (window.myChart) {
+                window.myChart.destroy();
+            }
+        }
+        
+        // Function to process the OCR text and extract data
+        function processReceiptText(text) {
+            const lines = text.split('\n').filter(line => line.trim() !== '');
+            const products = [];
+
+            // Simple pattern matching to find product names and prices
+            lines.forEach(line => {
+                const match = line.match(/(.+?)\s+([\d,.]+)/);
+                if (match) {
+                    const product = match[1].trim();
+                    const price = parseFloat(match[2].replace(/,/g, ''));
+                    if (!isNaN(price)) {
+                        products.push({ product, price });
+                    }
+                }
+            });
+
+            if (products.length > 0) {
+                displayResults(products);
+                drawChart(products);
+                resultsSection.classList.remove('hidden');
+                messageBox.textContent = '';
+            } else {
+                messageBox.textContent = 'レシートから商品情報を検出できませんでした。より鮮明な画像で再度お試しください。';
+                resultsSection.classList.add('hidden');
+            }
+        }
+
+        // Function to display the extracted products in the UI
+        function displayResults(products) {
+            productList.innerHTML = '';
+            products.forEach(item => {
+                const p = document.createElement('p');
+                p.textContent = `${item.product}: ¥${item.price.toLocaleString()}`;
+                p.classList.add('text-lg');
+                productList.appendChild(p);
+            });
+        }
+
+        // Function to draw the chart using Chart.js
+        function drawChart(products) {
+            const ctx = document.getElementById('price-chart').getContext('2d');
+            const productLabels = products.map(item => item.product);
+            const productPrices = products.map(item => item.price);
+
+            if (window.myChart) {
+                window.myChart.destroy();
+            }
+
+            window.myChart = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels: productLabels,
+                    datasets: [{
+                        label: '商品価格 (円)',
+                        data: productPrices,
+                        backgroundColor: 'rgba(59, 130, 246, 0.6)',
+                        borderColor: 'rgba(59, 130, 246, 1)',
+                        borderWidth: 1
+                    }]
+                },
+                options: {
+                    responsive: true,
+                    scales: {
+                        y: {
+                            beginAtZero: true,
+                            title: {
+                                display: true,
+                                text: '価格 (円)'
+                            }
+                        }
+                    },
+                    plugins: {
+                        legend: {
+                            display: false
+                        },
+                        tooltip: {
+                            callbacks: {
+                                label: function(context) {
+                                    let label = context.dataset.label || '';
+                                    if (label) {
+                                        label += ': ';
+                                    }
+                                    label += new Intl.NumberFormat('ja-JP', { style: 'currency', currency: 'JPY' }).format(context.raw);
+                                    return label;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    </script>
+</body>
+</html>
